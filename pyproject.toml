@@ -1,0 +1,6 @@
+[project]
+name = "fusion-fury-forge"
+version = "0.1.0"
+description = "Thin Vercel serverless landing; full app runs locally (see requirements-full.txt)."
+requires-python = ">=3.12"
+dependencies = []

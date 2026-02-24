@@ -88,6 +88,7 @@ class FusionState(TypedDict):
     source: str                    # "github" | "local"
     github_query: str              # GitHub search query (when source == "github")
     local_path: str                # Local folder path (when source == "local")
+    local_include_all_files: bool  # When local: include all files (ignore 12‑month dormant filter)
     fusion_goal: str               # What the user wants to build / achieve
 
     # Excavation outputs
@@ -208,10 +209,12 @@ def _excavate_github(query: str, max_repos: int = 5) -> tuple[list[dict], list[d
 # Excavation: local folder
 # ---------------------------------------------------------------------------
 
-def _excavate_local(folder: str, max_files: int = 10) -> tuple[list[dict], list[dict]]:
+def _excavate_local(
+    folder: str, max_files: int = 10, include_all_files: bool = False
+) -> tuple[list[dict], list[dict]]:
     """
-    Walk a local folder and return dormant-looking code snippets.
-    "Dormant" here means last modified > DORMANT_MONTHS months ago.
+    Walk a local folder and return code snippets.
+    By default only files not modified in DORMANT_MONTHS are included; set include_all_files=True to harvest all.
     """
     repos_meta: list[dict] = []
     snippets: list[dict] = []
@@ -222,7 +225,6 @@ def _excavate_local(folder: str, max_files: int = 10) -> tuple[list[dict], list[
     if not folder_path.is_dir():
         return repos_meta, snippets
 
-    # Try to detect git repos inside the folder
     if _HAS_GIT:
         try:
             grepo = git.Repo(str(folder_path), search_parent_directories=True)
@@ -257,8 +259,12 @@ def _excavate_local(folder: str, max_files: int = 10) -> tuple[list[dict], list[
             if collected >= max_files:
                 break
             try:
-                mtime = datetime.datetime.fromtimestamp(filepath.stat().st_mtime)
-                if mtime < cutoff:
+                if include_all_files:
+                    include = True
+                else:
+                    mtime = datetime.datetime.fromtimestamp(filepath.stat().st_mtime)
+                    include = mtime < cutoff
+                if include:
                     raw = filepath.read_text(errors="replace")
                     snippets.append(
                         {
@@ -295,8 +301,12 @@ def excavate_dormant(state: FusionState) -> dict:
         repos, snippets = _excavate_github(query)
     else:
         folder = state.get("local_path", ".")
-        updates["log"].append(f"🔍 Excavating local folder: {folder}")
-        repos, snippets = _excavate_local(folder)
+        include_all = state.get("local_include_all_files", False)
+        updates["log"].append(
+            f"🔍 Excavating local folder: {folder}"
+            + (" (all files)" if include_all else " (dormant only)")
+        )
+        repos, snippets = _excavate_local(folder, include_all_files=include_all)
 
     updates["dormant_repos"] = repos
     updates["snippets"] = snippets
@@ -383,9 +393,8 @@ def generate_war_report(state: FusionState) -> dict:
     repo_names = ", ".join(r["name"] for r in repos[:3]) or "the void"
     snippet_count = len(snippets)
 
-    if not _HAS_OLLAMA:
-        # Fallback hand-crafted report
-        report = textwrap.dedent(
+    def _fallback_war_report() -> str:
+        return textwrap.dedent(
             f"""
             🎤 WAR REPORT — FUSION FURY FORGE 🔥
 
@@ -398,6 +407,9 @@ def generate_war_report(state: FusionState) -> dict:
             VICTORY. The forge never sleeps. 🏆
             """
         ).strip()
+
+    if not _HAS_OLLAMA:
+        report = _fallback_war_report()
     else:
         prompt = textwrap.dedent(
             f"""
@@ -411,8 +423,8 @@ def generate_war_report(state: FusionState) -> dict:
             llm = ChatOllama(model=OLLAMA_MODEL, base_url=OLLAMA_BASE_URL, temperature=0.9)
             response = llm.invoke([HumanMessage(content=prompt)])
             report = response.content
-        except Exception as exc:
-            report = f"War report generation failed: {exc}"
+        except Exception:
+            report = _fallback_war_report()
 
     updates["war_report"] = report
     updates["log"].append("🎤 War report generated.")
@@ -488,6 +500,7 @@ def run_fusion(
     source: str,
     github_query: str,
     local_path: str,
+    local_include_all_files: bool,
     fusion_goal: str,
 ) -> tuple[str, str, str, str | None]:
     """
@@ -495,10 +508,12 @@ def run_fusion(
 
     Returns (fused_component, war_report, log_text, audio_path_or_None).
     """
+    local_path_normalized = (local_path or ".").strip() or "."
     initial_state: FusionState = {
         "source": source.lower(),
         "github_query": github_query,
-        "local_path": local_path,
+        "local_path": local_path_normalized,
+        "local_include_all_files": local_include_all_files,
         "fusion_goal": fusion_goal,
         "dormant_repos": [],
         "snippets": [],
@@ -657,6 +672,10 @@ def build_ui() -> gr.Blocks:
                     label="Source Type",
                     interactive=True,
                 )
+                gr.Markdown(
+                    "*Local:* type a path or browse (e.g. Grok export folder). Harvests code not modified in 12+ months.",
+                    elem_classes=["excavation-hint"],
+                )
 
                 github_query = gr.Textbox(
                     label="GitHub Search Query",
@@ -667,8 +686,22 @@ def build_ui() -> gr.Blocks:
 
                 local_path = gr.Textbox(
                     label="Local Folder Path",
-                    placeholder="/path/to/your/old/projects",
-                    value="",
+                    placeholder="e.g. . or /home/you/Downloads/grok_export",
+                    value=".",
+                    visible=False,
+                )
+
+                local_folder_browser = gr.FileExplorer(
+                    root_dir=str(Path.home()),
+                    file_count="single",
+                    label="Browse to folder",
+                    height=220,
+                    visible=False,
+                )
+
+                local_include_all_files = gr.Checkbox(
+                    label="Include all files (ignore 12‑month dormant filter)",
+                    value=False,
                     visible=False,
                 )
 
@@ -710,23 +743,41 @@ def build_ui() -> gr.Blocks:
                             interactive=False,
                         )
 
-        # Toggle visibility based on source
         def _toggle_source(choice: str):
             return (
                 gr.update(visible=(choice == "GitHub")),
+                gr.update(visible=(choice == "Local")),
+                gr.update(visible=(choice == "Local")),
                 gr.update(visible=(choice == "Local")),
             )
 
         source_radio.change(
             fn=_toggle_source,
             inputs=[source_radio],
-            outputs=[github_query, local_path],
+            outputs=[github_query, local_path, local_folder_browser, local_include_all_files],
         )
 
-        # Wire up the main run button
+        def _on_browse_select(sel: str | list[str] | None) -> str:
+            if sel is None:
+                return "."
+            path_str = sel[0] if isinstance(sel, list) and sel else (sel if isinstance(sel, str) else ".")
+            if not path_str:
+                return "."
+            p = Path(path_str)
+            if not p.is_absolute():
+                p = Path.home() / p
+            p = p.resolve()
+            return str(p.parent) if p.is_file() else str(p)
+
+        local_folder_browser.change(
+            fn=_on_browse_select,
+            inputs=[local_folder_browser],
+            outputs=[local_path],
+        )
+
         run_btn.click(
             fn=run_fusion,
-            inputs=[source_radio, github_query, local_path, fusion_goal],
+            inputs=[source_radio, github_query, local_path, local_include_all_files, fusion_goal],
             outputs=[fused_output, war_output, log_output, audio_output],
         )
 
@@ -774,10 +825,10 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 gh = Github(auth=Auth.Token(GITHUB_TOKEN)) if GITHUB_TOKEN else None
 groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL)
 TEMP_CLONE_DIR = os.getenv("TEMP_CLONE_DIR", "/tmp/fusion_fury_clone")
 
-# Available Groq models for the UI selector
+# Available Groq models for the UI selector (value must be in this list for Dropdown)
 AVAILABLE_MODELS = [
     "llama-3.3-70b-versatile",
     "llama3-70b-8192",
@@ -785,6 +836,7 @@ AVAILABLE_MODELS = [
     "mixtral-8x7b-32768",
     "gemma2-9b-it",
 ]
+DEFAULT_GROQ_MODEL = AVAILABLE_MODELS[0]
 
 
 DORMANCY_THRESHOLD_DAYS = 365  # repo is "dormant" if not pushed in over a year
@@ -857,7 +909,9 @@ def _call_llm(prompt: str) -> str:
         model=GROQ_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.7,
-        max_tokens=2048,
+        max_completion_tokens=2048,
+        top_p=1,
+        stream=False,
     )
     return response.choices[0].message.content or ""
 
@@ -874,8 +928,10 @@ def _call_llm_stream(prompt: str, model: str = GROQ_MODEL) -> Iterator[str]:
         model=model,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.7,
-        max_tokens=2048,
+        max_completion_tokens=2048,
+        top_p=1,
         stream=True,
+        stop=None,
     ) as stream:
         for chunk in stream:
             delta = chunk.choices[0].delta.content or ""
@@ -1027,17 +1083,17 @@ with gr.Blocks(title="Fusion Fury Forge 🐼💀💎") as demo:
                 "https://github.com/olduser/dead-repo"
             ),
             lines=2,
-            scale=4,
+            scale=3,
         )
-
-    with gr.Row():
         model_selector = gr.Dropdown(
             choices=AVAILABLE_MODELS,
-            value=GROQ_MODEL,
+            value=GROQ_MODEL if GROQ_MODEL in AVAILABLE_MODELS else DEFAULT_GROQ_MODEL,
             label="🤖 Model",
             scale=1,
         )
-        fuse_btn = gr.Button("🔥 UNLEASH THE PANDA NECROMANCY", elem_id="fuse-btn", variant="primary", scale=3)
+
+    with gr.Row():
+        fuse_btn = gr.Button("🔥 UNLEASH THE PANDA NECROMANCY", elem_id="fuse-btn", variant="primary")
 
     status_out = gr.Markdown(value="", label="Status")
 
@@ -1081,4 +1137,4 @@ with gr.Blocks(title="Fusion Fury Forge 🐼💀💎") as demo:
 app = gr.routes.App.create_app(demo)
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0", server_port=int(os.getenv("PORT", "7860")), theme=gr.themes.Soft(primary_hue="purple", secondary_hue="pink"), css=_CSS)
+    demo.launch(server_name="0.0.0.0", server_port=int(os.getenv("PORT", "7860")), theme=gr.themes.Soft(primary_hue="purple", secondary_hue="pink"), css=_CSS, pwa=True)

@@ -30,7 +30,7 @@ The Gradio UI streams the generated code **token by token** with live status ind
 ```bash
 git clone https://github.com/kwizzlesurp10-ctrl/fusion-fury-forge
 cd fusion-fury-forge
-pip install -r requirements.txt
+pip install -r requirements-full.txt
 ```
 
 ### 2. Configure Environment
@@ -63,7 +63,7 @@ python main.py
 
 ### Model Selector
 
-Pick from 5 Groq-hosted models in the UI dropdown:
+Pick from 5 Groq-hosted models in the **🤖 Model** dropdown (same row as the goal input):
 - `llama-3.3-70b-versatile` (default — best quality)
 - `llama3-70b-8192`
 - `llama3-8b-8192` (fastest)
@@ -125,7 +125,7 @@ The `vercel.json` routes all traffic to `api/index.py`, which exports the Gradio
 
 ```bash
 pip install pytest
-pytest tests/ -v
+python -m pytest tests/ -v
 ```
 
 29 tests covering excavation, LLM streaming, prompt building, output parsing, Gradio interface, and ASGI export — all run without live API keys.
