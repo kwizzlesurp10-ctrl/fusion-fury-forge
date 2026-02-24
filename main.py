@@ -3,7 +3,7 @@
 import os
 import shutil
 from datetime import datetime, timezone
-from typing import List, TypedDict
+from typing import Generator, Iterator, List, TypedDict
 from urllib.parse import urlparse
 
 import git
@@ -23,6 +23,15 @@ groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 TEMP_CLONE_DIR = os.getenv("TEMP_CLONE_DIR", "/tmp/fusion_fury_clone")
+
+# Available Groq models for the UI selector
+AVAILABLE_MODELS = [
+    "llama-3.3-70b-versatile",
+    "llama3-70b-8192",
+    "llama3-8b-8192",
+    "mixtral-8x7b-32768",
+    "gemma2-9b-it",
+]
 
 
 DORMANCY_THRESHOLD_DAYS = 365  # repo is "dormant" if not pushed in over a year
@@ -85,7 +94,7 @@ def excavate_dormant(path_or_repo: str) -> List[str]:
 
 
 def _call_llm(prompt: str) -> str:
-    """Call the configured LLM and return the text response."""
+    """Call the configured LLM and return the full text response."""
     if groq_client is None:
         return (
             "# No LLM configured — set GROQ_API_KEY in your environment.\n"
@@ -100,14 +109,35 @@ def _call_llm(prompt: str) -> str:
     return response.choices[0].message.content or ""
 
 
-def fuse_snippets(state: FusionState) -> FusionState:
-    """Alchemist core: savage prompt to LLM — stitches dead code into gold."""
-    snippet_block = "\n\n".join(state["code_snippets"]) if state["code_snippets"] else "(no snippets found)"
-    prompt = f"""
+def _call_llm_stream(prompt: str, model: str = GROQ_MODEL) -> Iterator[str]:
+    """Stream tokens from the LLM one chunk at a time."""
+    if groq_client is None:
+        yield (
+            "# No LLM configured — set GROQ_API_KEY in your environment.\n"
+            "# The panda needs fuel to resurrect code. 🐼\n"
+        )
+        return
+    with groq_client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.7,
+        max_tokens=2048,
+        stream=True,
+    ) as stream:
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content or ""
+            if delta:
+                yield delta
+
+
+def _build_fusion_prompt(goal: str, snippets: List[str]) -> str:
+    """Build the necromancer LLM prompt from goal + snippets."""
+    snippet_block = "\n\n".join(snippets) if snippets else "(no snippets found)"
+    return f"""
 You are a battle-scarred AI code necromancer panda.
 Stitch these dormant code fossils into ONE advanced AI component for the goal below.
 
-GOAL: {state["goal"]}
+GOAL: {goal}
 
 SNIPPETS:
 {snippet_block}
@@ -118,9 +148,10 @@ OUTPUT FORMAT (strictly):
 
 Keep it lethal. No bloat. No filler. Ship-it-now energy only.
 """
-    raw = _call_llm(prompt)
 
-    # Parse fused code from markdown code block
+
+def _parse_llm_output(raw: str) -> tuple[str, str]:
+    """Parse (fused_code, bars) from raw LLM output."""
     code_start = raw.find(_CODE_BLOCK_PREFIX)
     if code_start != -1:
         code_end = raw.rfind(_CODE_FENCE, code_start + len(_CODE_FENCE))
@@ -128,12 +159,17 @@ Keep it lethal. No bloat. No filler. Ship-it-now energy only.
     else:
         fused = "# Fusion incomplete — no code block returned. Manual stitch required.\n"
 
-    # Extract bars: everything after the code block
     code_end_idx = raw.rfind(_CODE_FENCE)
     bars = raw[code_end_idx + len(_CODE_FENCE) :].strip() if code_end_idx != -1 else raw.strip()
     if not bars:
         bars = "Panda claws ripped code from graves...\nNeon stitches glow, chains swing in rain..."
+    return fused, bars
 
+
+def fuse_snippets(state: FusionState) -> FusionState:
+    """Alchemist core: savage prompt to LLM — stitches dead code into gold."""
+    raw = _call_llm(_build_fusion_prompt(state["goal"], state["code_snippets"]))
+    fused, bars = _parse_llm_output(raw)
     report = bars + "\n\n🐼💀 Fused component ready to dominate."
     return {"fused_code": fused, "report": report}
 
@@ -156,38 +192,53 @@ forge_app = workflow.compile()
 
 
 # ---------------------------------------------------------------------------
-# Gradio interface function
+# Gradio interface function — streaming generator
 # ---------------------------------------------------------------------------
 
-def gradio_interface(goal: str):
+_ART_DESC = (
+    "Battle-scarred neon-stitched panda ripping code zombies in electric pink/cyan fog alley — "
+    "volumetric rain, glowing sutures, Cuban link chains swinging, diamond grill flashing, "
+    "graffiti hoodie drenched in neon overload, motion-blur flow trails, 90s boom-bap thunder."
+)
+_MIXTAPE = (
+    "🎤 Yo! Fusion Fury dropped. Code resurrected from the digital grave. "
+    "Streets shook. Chains swinging. Panda necromancer WINS. 🐼🔥💎"
+)
+
+
+def gradio_interface(
+    goal: str,
+    model: str = GROQ_MODEL,
+) -> Generator[tuple[str, str, str, str, str], None, None]:
+    """Streaming generator: yields (code, report, art, mixtape, status) tuples."""
     if not goal or not goal.strip():
-        return (
+        yield (
             "# Provide a goal, local path, or GitHub URL to begin.",
             "No goal — no resurrection. Drop your target above. 🐼",
-            "(waiting for a target)",
-            "(waiting for a target)",
+            "",
+            "",
+            "⚠️ Enter a goal above and hit the button.",
         )
+        return
 
-    initial_state: FusionState = {
-        "goal": goal.strip(),
-        "code_snippets": [],
-        "fused_code": "",
-        "report": "",
-    }
+    # Step 1 — excavate
+    yield "", "", "", "", "🔍 **Excavating** code fossils from the digital grave..."
+    snippets = excavate_dormant(goal.strip())
+    count_msg = f"⚗️ Found **{len(snippets)}** snippet(s). Unleashing panda necromancy..."
+    yield "", "", "", "", count_msg
 
-    result = forge_app.invoke(initial_state)
+    # Step 2 — stream LLM
+    prompt = _build_fusion_prompt(goal.strip(), snippets)
+    raw_accumulator = ""
+    for token in _call_llm_stream(prompt, model=model):
+        raw_accumulator += token
+        partial_code, _ = _parse_llm_output(raw_accumulator)
+        yield partial_code, "", "", "", "🔥 **Fusing** — panda stitching dead code live..."
 
-    art_desc = (
-        "Battle-scarred neon-stitched panda ripping code zombies in electric pink/cyan fog alley — "
-        "volumetric rain, glowing sutures, Cuban link chains swinging, diamond grill flashing, "
-        "graffiti hoodie drenched in neon overload, motion-blur flow trails, 90s boom-bap thunder."
-    )
-    mixtape = (
-        "🎤 Yo! Fusion Fury dropped. Code resurrected from the digital grave. "
-        "Streets shook. Chains swinging. Panda necromancer WINS. 🐼🔥💎"
-    )
-
-    return result["fused_code"], result["report"], art_desc, mixtape
+    # Step 3 — final parse & emit
+    fused_code, bars = _parse_llm_output(raw_accumulator)
+    report = bars + "\n\n🐼💀 Fused component ready to dominate."
+    yield fused_code, report, _ART_DESC, _MIXTAPE, "✅ **Done** — code resurrected. Streets shook."
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +277,16 @@ with gr.Blocks(title="Fusion Fury Forge 🐼💀💎") as demo:
             scale=4,
         )
 
-    fuse_btn = gr.Button("🔥 UNLEASH THE PANDA NECROMANCY", elem_id="fuse-btn", variant="primary")
+    with gr.Row():
+        model_selector = gr.Dropdown(
+            choices=AVAILABLE_MODELS,
+            value=GROQ_MODEL,
+            label="🤖 Model",
+            scale=1,
+        )
+        fuse_btn = gr.Button("🔥 UNLEASH THE PANDA NECROMANCY", elem_id="fuse-btn", variant="primary", scale=3)
+
+    status_out = gr.Markdown(value="", label="Status")
 
     with gr.Row():
         code_out = gr.Code(
@@ -259,8 +319,8 @@ with gr.Blocks(title="Fusion Fury Forge 🐼💀💎") as demo:
 
     fuse_btn.click(
         fn=gradio_interface,
-        inputs=goal_input,
-        outputs=[code_out, report_out, art_out, mix_out],
+        inputs=[goal_input, model_selector],
+        outputs=[code_out, report_out, art_out, mix_out, status_out],
         api_name="forge",
     )
 

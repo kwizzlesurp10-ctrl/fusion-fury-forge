@@ -4,7 +4,6 @@ Mocks LLM and GitHub so tests pass without API keys.
 """
 import os
 import sys
-import tempfile
 import textwrap
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -25,6 +24,14 @@ def _mock_groq_response(content: str):
     """Build a mock Groq ChatCompletion response."""
     choice = SimpleNamespace(message=SimpleNamespace(content=content))
     return SimpleNamespace(choices=[choice])
+
+
+def _consume_generator(gen):
+    """Consume a generator and return the final yielded value."""
+    last = None
+    for value in gen:
+        last = value
+    return last
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +146,99 @@ class TestCallLlm:
 
 
 # ---------------------------------------------------------------------------
+# _call_llm_stream
+# ---------------------------------------------------------------------------
+
+class TestCallLlmStream:
+    def test_no_client_yields_placeholder(self):
+        from main import _call_llm_stream
+        with patch("main.groq_client", None):
+            result = list(_call_llm_stream("hello"))
+        assert any("GROQ_API_KEY" in chunk for chunk in result)
+
+    def test_streams_chunks(self):
+        from main import _call_llm_stream
+
+        # Simulate a Groq streaming response context manager
+        chunk1 = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="hello "))])
+        chunk2 = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="world"))])
+        stream_ctx = MagicMock()
+        stream_ctx.__enter__ = MagicMock(return_value=iter([chunk1, chunk2]))
+        stream_ctx.__exit__ = MagicMock(return_value=False)
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = stream_ctx
+
+        with patch("main.groq_client", mock_client):
+            result = list(_call_llm_stream("hello"))
+
+        assert "hello " in result
+        assert "world" in result
+
+    def test_empty_delta_skipped(self):
+        from main import _call_llm_stream
+
+        chunk_empty = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=""))])
+        chunk_real = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="code"))])
+        stream_ctx = MagicMock()
+        stream_ctx.__enter__ = MagicMock(return_value=iter([chunk_empty, chunk_real]))
+        stream_ctx.__exit__ = MagicMock(return_value=False)
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = stream_ctx
+
+        with patch("main.groq_client", mock_client):
+            result = list(_call_llm_stream("hello"))
+
+        assert "" not in result
+        assert "code" in result
+
+
+# ---------------------------------------------------------------------------
+# _build_fusion_prompt
+# ---------------------------------------------------------------------------
+
+class TestBuildFusionPrompt:
+    def test_includes_goal(self):
+        from main import _build_fusion_prompt
+        prompt = _build_fusion_prompt("build a RAG agent", [])
+        assert "build a RAG agent" in prompt
+
+    def test_includes_snippets(self):
+        from main import _build_fusion_prompt
+        prompt = _build_fusion_prompt("goal", ["def foo(): pass", "x = 1"])
+        assert "def foo(): pass" in prompt
+
+    def test_no_snippets_placeholder(self):
+        from main import _build_fusion_prompt
+        prompt = _build_fusion_prompt("goal", [])
+        assert "(no snippets found)" in prompt
+
+
+# ---------------------------------------------------------------------------
+# _parse_llm_output
+# ---------------------------------------------------------------------------
+
+class TestParseLlmOutput:
+    def test_extracts_code_and_bars(self):
+        from main import _parse_llm_output
+        raw = "```python\ndef fused(): return 42\n```\nPanda claws rip graves"
+        code, bars = _parse_llm_output(raw)
+        assert "def fused(): return 42" in code
+        assert "Panda claws" in bars
+
+    def test_no_code_block_returns_fallback(self):
+        from main import _parse_llm_output
+        code, _ = _parse_llm_output("no code block here")
+        assert "# Fusion incomplete" in code
+
+    def test_empty_bars_returns_default(self):
+        from main import _parse_llm_output
+        _, bars = _parse_llm_output("```python\npass\n```")
+        assert bars  # should have a fallback placeholder
+
+
+# ---------------------------------------------------------------------------
 # fuse_snippets
 # ---------------------------------------------------------------------------
 
@@ -184,43 +284,77 @@ class TestFuseSnippets:
 
 
 # ---------------------------------------------------------------------------
-# gradio_interface (end-to-end via mocked LLM)
+# gradio_interface (streaming generator — end-to-end via mocked LLM)
 # ---------------------------------------------------------------------------
 
 class TestGradioInterface:
     def test_empty_goal_returns_placeholder(self):
         from main import gradio_interface
-        code, report, art, mix = gradio_interface("")
+        code, report, art, mix, status = _consume_generator(gradio_interface(""))
         assert "Provide a goal" in code
 
     def test_blank_goal_returns_placeholder(self):
         from main import gradio_interface
-        code, report, art, mix = gradio_interface("   ")
+        code, report, art, mix, status = _consume_generator(gradio_interface("   "))
         assert "Provide a goal" in code
 
-    def test_valid_goal_returns_four_outputs(self, tmp_path):
+    def test_valid_goal_yields_multiple_times(self, tmp_path):
         from main import gradio_interface
-        # Create a tiny local dir with one .py file
         (tmp_path / "old.py").write_text("def ancient(): pass")
-        llm_output = "```python\ndef resurrected(): return 99\n```\nPanda war bars"
-        with patch("main._call_llm", return_value=llm_output):
-            result = gradio_interface(str(tmp_path))
-        assert len(result) == 4
-        code, report, art, mix = result
+        llm_tokens = ["```python\n", "def resurrected(): return 99\n", "```\n", "Panda war bars"]
+
+        def fake_stream(prompt, model=None):
+            yield from llm_tokens
+
+        with patch("main._call_llm_stream", side_effect=fake_stream):
+            results = list(gradio_interface(str(tmp_path)))
+
+        # Should yield status steps + final
+        assert len(results) >= 3
+
+    def test_valid_goal_final_output(self, tmp_path):
+        from main import gradio_interface
+        (tmp_path / "old.py").write_text("def ancient(): pass")
+        llm_tokens = ["```python\n", "def resurrected(): return 99\n", "```\n", "Panda war bars"]
+
+        def fake_stream(prompt, model=None):
+            yield from llm_tokens
+
+        with patch("main._call_llm_stream", side_effect=fake_stream):
+            code, report, art, mix, status = _consume_generator(gradio_interface(str(tmp_path)))
+
         assert "resurrected" in code
         assert "dominate" in report
         assert "panda" in art.lower()
         assert "🐼" in mix
+        assert "Done" in status
 
     def test_github_url_goal(self):
         from main import gradio_interface
-        llm_output = "```python\npass\n```\nbars"
+        llm_tokens = ["```python\npass\n```"]
+
+        def fake_stream(prompt, model=None):
+            yield from llm_tokens
+
         with (
-            patch("main.gh", None),  # no GitHub client — safe skip
-            patch("main._call_llm", return_value=llm_output),
+            patch("main.gh", None),
+            patch("main._call_llm_stream", side_effect=fake_stream),
         ):
-            result = gradio_interface("https://github.com/someone/dead-repo")
-        assert len(result) == 4
+            result = _consume_generator(gradio_interface("https://github.com/someone/dead-repo"))
+        assert len(result) == 5
+
+    def test_status_shows_excavating_then_done(self, tmp_path):
+        from main import gradio_interface
+        (tmp_path / "x.py").write_text("pass")
+
+        def fake_stream(prompt, model=None):
+            yield "```python\npass\n```"
+
+        with patch("main._call_llm_stream", side_effect=fake_stream):
+            statuses = [r[4] for r in gradio_interface(str(tmp_path))]
+
+        assert any("Excavating" in s for s in statuses)
+        assert any("Done" in s for s in statuses)
 
 
 # ---------------------------------------------------------------------------
@@ -231,5 +365,5 @@ class TestAsgiApp:
     def test_app_is_exported(self):
         import main
         assert hasattr(main, "app")
-        # Should be a Starlette/FastAPI-compatible ASGI app
         assert callable(main.app)
+
