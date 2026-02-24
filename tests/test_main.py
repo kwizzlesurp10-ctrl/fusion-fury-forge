@@ -10,7 +10,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
+_DORMANT_DAYS_TEST = 400   # well above the 365-day dormancy threshold
+_ACTIVE_DAYS_TEST = 10    # well below the 365-day dormancy threshold
 
 # Ensure project root is on path
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -63,7 +64,7 @@ class TestExcavateDormant:
         """Active GitHub repo (dormant >365 days) triggers clone + local scan."""
         from main import excavate_dormant
 
-        old_date = datetime.now(timezone.utc) - timedelta(days=400)
+        old_date = datetime.now(timezone.utc) - timedelta(days=_DORMANT_DAYS_TEST)
         mock_repo = MagicMock()
         mock_repo.pushed_at = old_date
 
@@ -88,7 +89,7 @@ class TestExcavateDormant:
         """Repo pushed recently should NOT be cloned."""
         from main import excavate_dormant
 
-        recent_date = datetime.now(timezone.utc) - timedelta(days=10)
+        recent_date = datetime.now(timezone.utc) - timedelta(days=_ACTIVE_DAYS_TEST)
         mock_repo = MagicMock()
         mock_repo.pushed_at = recent_date
 

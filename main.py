@@ -4,6 +4,7 @@ import os
 import shutil
 from datetime import datetime, timezone
 from typing import List, TypedDict
+from urllib.parse import urlparse
 
 import git
 import gradio as gr
@@ -22,6 +23,12 @@ groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 TEMP_CLONE_DIR = os.getenv("TEMP_CLONE_DIR", "/tmp/fusion_fury_clone")
+
+
+DORMANCY_THRESHOLD_DAYS = 365  # repo is "dormant" if not pushed in over a year
+MAX_SNIPPETS = 5               # max snippets to extract from a target (speed cap)
+_CODE_BLOCK_PREFIX = "```python"
+_CODE_FENCE = "```"
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +61,7 @@ def excavate_dormant(path_or_repo: str) -> List[str]:
                     except OSError:
                         pass
 
-    elif gh and "github.com" in path_or_repo:
+    elif gh and urlparse(path_or_repo).hostname == "github.com":
         # Clone dormant public repo
         repo_name = path_or_repo.split("github.com/")[-1].rstrip("/")
         try:
@@ -65,7 +72,7 @@ def excavate_dormant(path_or_repo: str) -> List[str]:
             if pushed_at.tzinfo is None:
                 pushed_at = pushed_at.replace(tzinfo=timezone.utc)
             days_dormant = (now - pushed_at).days
-            if days_dormant > 365:  # dormant: not pushed in over a year
+            if days_dormant > DORMANCY_THRESHOLD_DAYS:
                 clone_dir = TEMP_CLONE_DIR
                 if os.path.exists(clone_dir):
                     shutil.rmtree(clone_dir)
@@ -74,7 +81,7 @@ def excavate_dormant(path_or_repo: str) -> List[str]:
         except Exception:
             pass
 
-    return snippets[:5]  # limit for speed
+    return snippets[:MAX_SNIPPETS]
 
 
 def _call_llm(prompt: str) -> str:
@@ -114,16 +121,16 @@ Keep it lethal. No bloat. No filler. Ship-it-now energy only.
     raw = _call_llm(prompt)
 
     # Parse fused code from markdown code block
-    code_start = raw.find("```python")
+    code_start = raw.find(_CODE_BLOCK_PREFIX)
     if code_start != -1:
-        code_end = raw.rfind("```", code_start + 3)
-        fused = raw[code_start + 9 : code_end].strip()
+        code_end = raw.rfind(_CODE_FENCE, code_start + len(_CODE_FENCE))
+        fused = raw[code_start + len(_CODE_BLOCK_PREFIX) : code_end].strip()
     else:
         fused = "# Fusion incomplete — no code block returned. Manual stitch required.\n"
 
     # Extract bars: everything after the code block
-    code_end_idx = raw.rfind("```")
-    bars = raw[code_end_idx + 3 :].strip() if code_end_idx != -1 else raw.strip()
+    code_end_idx = raw.rfind(_CODE_FENCE)
+    bars = raw[code_end_idx + len(_CODE_FENCE) :].strip() if code_end_idx != -1 else raw.strip()
     if not bars:
         bars = "Panda claws ripped code from graves...\nNeon stitches glow, chains swing in rain..."
 
