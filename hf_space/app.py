@@ -6,8 +6,6 @@ from datetime import datetime, timezone
 from typing import Generator, Iterator, List, TypedDict
 from urllib.parse import urlparse
 
-import spaces
-
 import git
 import gradio as gr
 from dotenv import load_dotenv
@@ -211,7 +209,6 @@ _MIXTAPE = (
 )
 
 
-@spaces.GPU(duration=120)
 def gradio_interface(
     goal: str,
     model: str = GROQ_MODEL,
@@ -330,12 +327,5 @@ with gr.Blocks(title="Fusion Fury Forge 🐼💀💎") as demo:
         api_name="forge",
     )
 
-# ASGI app for WSGI/ASGI hosts (e.g. gunicorn, uvicorn)
-app = gr.routes.App.create_app(demo)
-
-if __name__ == "__main__":
-    demo.launch(
-        server_name="0.0.0.0",
-        server_port=int(os.getenv("PORT", "7860")),
-        show_error=True,
-    )
+# Launch the app
+demo.queue().launch()
