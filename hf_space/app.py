@@ -6,14 +6,7 @@ from datetime import datetime, timezone
 from typing import Generator, Iterator, List, TypedDict
 from urllib.parse import urlparse
 
-try:
-    import spaces
-    if hasattr(spaces, "GPU"):
-        @spaces.GPU(duration=1)
-        def _spaces_gpu_startup():
-            pass
-except ImportError:
-    spaces = None
+import spaces
 
 import git
 import gradio as gr
@@ -218,7 +211,8 @@ _MIXTAPE = (
 )
 
 
-def _gradio_interface_impl(
+@spaces.GPU(duration=120)
+def gradio_interface(
     goal: str,
     model: str = GROQ_MODEL,
 ) -> Generator[tuple[str, str, str, str, str], None, None]:
@@ -251,12 +245,6 @@ def _gradio_interface_impl(
     fused_code, bars = _parse_llm_output(raw_accumulator)
     report = bars + "\n\n🐼💀 Fused component ready to dominate."
     yield fused_code, report, _ART_DESC, _MIXTAPE, "✅ **Done** — code resurrected. Streets shook."
-
-
-if spaces is not None and hasattr(spaces, "GPU"):
-    gradio_interface = spaces.GPU(duration=120)(_gradio_interface_impl)
-else:
-    gradio_interface = _gradio_interface_impl
 
 
 # ---------------------------------------------------------------------------
