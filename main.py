@@ -825,10 +825,6 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 gh = Github(auth=Auth.Token(GITHUB_TOKEN)) if GITHUB_TOKEN else None
 groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
-GROQ_MODEL = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL)
-TEMP_CLONE_DIR = os.getenv("TEMP_CLONE_DIR", "/tmp/fusion_fury_clone")
-
-# Available Groq models for the UI selector (value must be in this list for Dropdown)
 AVAILABLE_MODELS = [
     "llama-3.3-70b-versatile",
     "llama3-70b-8192",
@@ -837,6 +833,9 @@ AVAILABLE_MODELS = [
     "gemma2-9b-it",
 ]
 DEFAULT_GROQ_MODEL = AVAILABLE_MODELS[0]
+
+GROQ_MODEL = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL)
+TEMP_CLONE_DIR = os.getenv("TEMP_CLONE_DIR", "/tmp/fusion_fury_clone")
 
 
 DORMANCY_THRESHOLD_DAYS = 365  # repo is "dormant" if not pushed in over a year
